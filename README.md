@@ -5,7 +5,7 @@ Third-person control of your own vehicles in the **Civilization stage** of *Spor
 your land vehicles, ships or aircraft and drive it yourself: the camera sits behind it, WASD drives, the mouse aims
 and fires. Everything the vehicle does still goes through the game's own rules, ranges and cursors.
 
-Current version: **1.0.15**. Download `CivDrive.sporemod` from the [Releases](../../releases) page.
+Current version: **1.0.17**. Download `CivDrive.sporemod` from the [Releases](../../releases) page.
 
 ## Controls
 
@@ -108,12 +108,24 @@ To remove the mod, use **Spore ModAPI Easy Uninstaller → CivDrive**, or delete
 
 ## Compatibility
 
-The mod creates no files at all: no settings and no log. On start it checks the game's code byte for byte. It needs
-the Galactic Adventures "march2017" code (`SporeApp_ModAPIFix.exe`, or the October 2024 Steam and GOG build, which
-has the same code). If the code is different, or another mod changed the same places in an unexpected way, CivDrive
-changes nothing and a double click on a vehicle simply does nothing.
+CivDrive supports version 3.1.0.29 (October 2024) of *Spore Galactic Adventures*, whichever store it comes from:
 
-It works on Windows as well as under Wine and Proton, with Steam, EA app and GOG copies alike. On Windows, address
+- **GOG**: the `SporeApp.exe` of the current GOG download. It is the same file as the `SporeApp_ModAPIFix.exe` below
+  (SHA-256 `dc04aee5a3debc3f1ad4c1a937460e99a29b9bd3bc285008be83615dd5e59a37`), so everything checked with one holds
+  for the other.
+- **EA app and Origin**: `SporeApp_ModAPIFix.exe`, which the ModAPI Launcher Kit runs in place of the game's own
+  executable.
+- **Steam**: `SporeApp.exe`, the same game build with a section of Steam's protection on top.
+
+The older version 3.1.0.22 (March 2017) from GOG or Steam and the disc version have not been checked and may leave the
+mod switched off: update the game first. **Spore ModAPI Easy Uninstaller** shows the version of your copy in its
+bottom left corner.
+
+The mod creates no files at all: no settings and no log. On start it checks the game's code byte for byte. If the code
+is different, or another mod changed the same places in an unexpected way, CivDrive changes nothing and a double click
+on a vehicle simply does nothing.
+
+It works on Windows as well as under Wine and Proton, with GOG, Steam and EA app copies alike. On Windows, address
 space layout randomization (ASLR) can load the game away from its usual address, and the loader then adjusts every
 address stored in the game's code to match. CivDrive reaches every game function and value through the address the
 game was actually loaded at, and its byte checks take the loader's adjustments back out, so they compare the same
@@ -194,12 +206,12 @@ and `--msvc-sdk PATH`, and reads `CIV_DEPS` from the environment.
 
 ### Testing and releases
 
-Releases are checked with an offline replica of the mod's own code checks against the game executable, the same
-checks against the EA/Origin and Steam executables mapped at other base addresses with the loader's relocations
-applied, a Wine test of the relocation reader on those images, a test of the vector maths, and a Wine test that the
-game's caller of an order is found through another mod's hook in front of CivDrive's. These tools and the packaging
-scripts work on the game's own code, which cannot be redistributed, so they are not part of this repository, and the
-`.sporemod` is only published on the [Releases](../../releases) page.
+Releases are checked with an offline replica of the mod's own code checks against the game executable, the same checks
+against the EA/Origin executable, which is also GOG's, and the Steam one, mapped at other base addresses with the
+loader's relocations applied, a Wine test of the relocation reader on those images, a test of the vector maths, and a
+Wine test that the game's caller of an order is found through another mod's hook in front of CivDrive's. These tools
+and the packaging scripts work on the game's own code, which cannot be redistributed, so they are not part of this
+repository, and the `.sporemod` is only published on the [Releases](../../releases) page.
 
 ## Project layout
 
