@@ -122,11 +122,14 @@ constexpr int kOrderBribeNode = 11;
 constexpr int kOrderConvertCity = 3;
 
 bool Verify();
-bool SceneryStepBlocked(Simulator::cVehicle* controlled, const vm::V3& from, const vm::V3& to, bool transposed);
+bool SceneryStepBlocked(Simulator::cVehicle* controlled, const vm::V3& from, const vm::V3& to, bool transposed,
+                        vm::V3* normal = nullptr);
 void OnPlanetRocks(void* msg);
 bool HasOrders(Simulator::cVehicle* v);
 bool VehicleStepBlocked(Simulator::cVehicle* controlled, const vm::V3& from, const vm::V3& to, bool transposed,
-                        Simulator::cVehicle** hit);
+                        Simulator::cVehicle** hit, vm::V3* normal = nullptr);
+float TurnContact(Simulator::cVehicle* controlled, const vm::V3& at, float angle, bool transposed, vm::V3& push,
+                  Simulator::cVehicle** hit);
 Simulator::cVehicle* ForeignVehicleStepBlocked(Simulator::cVehicle* controlled, const void* spatial, const vm::V3& to,
                                                bool transposed, vm::V3& allowed);
 vm::V3 ContactPoint(Simulator::cVehicle* a, Simulator::cVehicle* b, bool transposed);

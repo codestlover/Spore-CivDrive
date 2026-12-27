@@ -48,6 +48,9 @@
 using namespace Simulator;
 
 static_assert(sizeof(cVehicle) == 0xd98, "cVehicle ABI");
+static_assert(offsetof(cVehicle, mStandardSpeed) == 0x218, "cVehicle::mStandardSpeed");
+static_assert(offsetof(cVehicle, mTurnRate) == 0x21c, "cVehicle::mTurnRate");
+static_assert(offsetof(cVehicle, mLocomotionHint) == 0xaf8, "cVehicle::mLocomotionHint");
 static_assert(offsetof(cVehicle, mLocomotion) == 0xb1c, "cVehicle::mLocomotion");
 static_assert(offsetof(cVehicle, mPurpose) == 0xb20, "cVehicle::mPurpose");
 static_assert(offsetof(cVehicle, mOrders) == 0xb68, "cVehicle::mOrders");
@@ -929,10 +932,10 @@ RockShape RockShapeFor(uint32_t id) {
     return shape;
 }
 
-bool PlanetRocksBlock(const vm::OBox& body, const vm::V3& step) {
+template <class Visit> void VisitRocks(const vm::OBox& body, float slack, Visit visit) {
     if (rockBatches.empty() || rockPlanet != static_cast<const void*>(Planet()))
-        return false;
-    float reach = vm::OBoxRadius(body) + vm::Len(step);
+        return;
+    float reach = vm::OBoxRadius(body) + slack;
     for (const auto& batch : rockBatches) {
         RockShape shape;
         bool known = false;
@@ -948,13 +951,21 @@ bool PlanetRocksBlock(const vm::OBox& body, const vm::V3& step) {
                 break;
             float radius = shape.radius * rock.Scale(), height = shape.height * rock.Scale();
             vm::V3 up = vm::Norm(at);
-            if (vm::Len(vm::Flatten(at - body.center, up)) > reach + radius ||
-                !vm::MovementEntersCylinder(body, step, at, up, radius, height))
-                continue;
-            return true;
+            if (vm::Len(vm::Flatten(at - body.center, up)) <= reach + radius && visit(at, up, radius, height))
+                return;
         }
     }
-    return false;
+}
+
+bool PlanetRocksBlock(const vm::OBox& body, const vm::V3& step, vm::V3* normal) {
+    bool blocked = false;
+    VisitRocks(body, vm::Len(step), [&](const vm::V3& at, const vm::V3& up, float radius, float height) {
+        blocked = vm::MovementEntersCylinder(body, step, at, up, radius, height);
+        if (blocked && normal)
+            *normal = vm::CylinderGlance(body, step, at, up);
+        return blocked;
+    });
+    return blocked;
 }
 }
 
@@ -991,7 +1002,7 @@ void OnPlanetRocks(void* msg) {
     rockBatches.push_back(std::move(batch));
 }
 
-bool SceneryStepBlocked(cVehicle* controlled, const vm::V3& from, const vm::V3& to, bool transposed) {
+bool SceneryStepBlocked(cVehicle* controlled, const vm::V3& from, const vm::V3& to, bool transposed, vm::V3* normal) {
     vm::OBox body;
     if (!sceneryOk || !vm::Finite(from) || !vm::Finite(to) || !VehicleBody(controlled, transposed, body))
         return false;
@@ -1016,7 +1027,7 @@ bool SceneryStepBlocked(cVehicle* controlled, const vm::V3& from, const vm::V3& 
         for (int c = 0; c < cellCount && !blocked; ++c)
             blocked = CellEntersModel(model, vm::OBoxBounds(cells[c]), step, obstacle);
     }
-    return blocked || PlanetRocksBlock(body, step);
+    return blocked || PlanetRocksBlock(body, step, normal);
 }
 
 bool GetVehicles(cVehicle**& begin, cVehicle**& end) {
@@ -1035,7 +1046,8 @@ bool GetVehicles(cVehicle**& begin, cVehicle**& end) {
     return begin && end && begin < end;
 }
 
-bool VehicleStepBlocked(cVehicle* controlled, const vm::V3& from, const vm::V3& to, bool transposed, cVehicle** hit) {
+bool VehicleStepBlocked(cVehicle* controlled, const vm::V3& from, const vm::V3& to, bool transposed, cVehicle** hit,
+                        vm::V3* normal) {
     if (hit)
         *hit = nullptr;
     vm::OBox body;
@@ -1056,10 +1068,56 @@ bool VehicleStepBlocked(cVehicle* controlled, const vm::V3& from, const vm::V3& 
         if (vm::MovementEntersOBox(body, step, other)) {
             if (hit)
                 *hit = *it;
+            if (normal) {
+                vm::V3 up = vm::Norm(from), face;
+                vm::OBoxContact(body, other, up, face);
+                *normal = vm::OBoxGlance(body, other, step, up, face);
+            }
             return true;
         }
     }
     return false;
+}
+
+float TurnContact(cVehicle* controlled, const vm::V3& at, float angle, bool transposed, vm::V3& push, cVehicle** hit) {
+    push = {};
+    *hit = nullptr;
+    vm::OBox body;
+    if (!vm::Finite(at) || !VehicleBody(controlled, transposed, body))
+        return 0;
+    vm::V3 up = vm::Norm(at);
+    body = vm::ShiftOBox(body, at - Position(Spatial(controlled)));
+    vm::OBox turned = vm::TurnOBox(body, at, up, angle);
+    float deepest = 0.002f, reach = vm::OBoxRadius(body) + vm::Len(body.center - at);
+    float most = std::fabs(angle) * reach + 0.02f;
+    cVehicle** begin = nullptr;
+    cVehicle** end = nullptr;
+    GetVehicles(begin, end);
+    for (auto** it = begin; it && it < end; ++it) {
+        vm::OBox other;
+        if (*it == controlled || !VehicleBody(*it, transposed, other) ||
+            vm::Len(other.center - at) > reach + vm::OBoxRadius(other))
+            continue;
+        vm::V3 normal;
+        float before = vm::OBoxContact(body, other, up, normal), after = vm::OBoxContact(turned, other, up, normal);
+        if (after > deepest && after > before + 1e-4f) {
+            deepest = after;
+            push = normal * std::fmin(after, most);
+            *hit = *it;
+        }
+    }
+    if (controlled->mLocomotion != kVehicleAir && rocksOk)
+        VisitRocks(body, reach, [&](const vm::V3& base, const vm::V3& rockUp, float radius, float height) {
+            float before = vm::CylinderPenetration(body, base, rockUp, radius, height);
+            float after = vm::CylinderPenetration(turned, base, rockUp, radius, height);
+            if (after > deepest && after > before + 1e-4f) {
+                deepest = after;
+                push = vm::CylinderNormal(turned, base, rockUp) * std::fmin(after, most);
+                *hit = nullptr;
+            }
+            return false;
+        });
+    return vm::Dot(push, push) > 0 ? deepest : 0.0f;
 }
 
 cVehicle* ForeignVehicleStepBlocked(cVehicle* controlled, const void* object, const vm::V3& to, bool transposed,

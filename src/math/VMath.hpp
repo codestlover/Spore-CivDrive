@@ -288,6 +288,10 @@ inline float Clamp(float v, float a, float b) {
     return v < a ? a : (v > b ? b : v);
 }
 
+inline float Lerp(float a, float b, float t) {
+    return a + (b - a) * t;
+}
+
 inline float Smooth(float t) {
     t = Clamp(t, 0, 1);
     return t * t * (3 - 2 * t);
@@ -381,15 +385,14 @@ inline bool MovementEntersOBox(const OBox& moving, const V3& step, const OBox& o
     if (!ValidOBox(moving) || !ValidOBox(obstacle) || !Finite(step) || Dot(step, step) < 1e-12f)
         return false;
     float start = OBoxPenetration(moving, obstacle);
-    if (start > 0)
-        return OBoxPenetration(ShiftOBox(moving, step), obstacle) > start + 1e-4f;
+    float most = start > 0 ? start + 1e-4f : 0.0f;
     float thin = 1e30f;
     for (int i = 0; i < 3; ++i)
         thin = std::fmin(thin, std::fmin(moving.half[i], obstacle.half[i]));
     int n = int(std::ceil(Len(step) / std::fmax(thin, 0.05f)));
     n = n < 1 ? 1 : (n > 64 ? 64 : n);
     for (int i = 1; i <= n; ++i)
-        if (OBoxPenetration(ShiftOBox(moving, step * (float(i) / float(n))), obstacle) > 0)
+        if (OBoxPenetration(ShiftOBox(moving, step * (float(i) / float(n))), obstacle) > most)
             return true;
     return false;
 }
@@ -448,6 +451,76 @@ inline bool MovementEntersCylinder(const OBox& moving, const V3& step, const V3&
     float before = CylinderPenetration(moving, base, up, radius, height);
     float after = CylinderPenetration(ShiftOBox(moving, step), base, up, radius, height);
     return after > 0 && after > before + 1e-4f;
+}
+
+inline OBox TurnOBox(OBox b, const V3& pivot, const V3& up, float angle) {
+    b.center = pivot + Rotate(b.center - pivot, up, angle);
+    for (auto& axis : b.axis)
+        axis = Rotate(axis, up, angle);
+    return b;
+}
+
+inline float OBoxContact(const OBox& a, const OBox& b, const V3& up, V3& normal) {
+    V3 axes[15];
+    int n = 0;
+    for (int i = 0; i < 3; ++i) {
+        axes[n++] = a.axis[i];
+        axes[n++] = b.axis[i];
+    }
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) {
+            V3 c = Cross(a.axis[i], b.axis[j]);
+            float l = Len(c);
+            if (l > 1e-2f)
+                axes[n++] = c * (1.0f / l);
+        }
+    V3 d = a.center - b.center;
+    float least = 1e30f;
+    for (int k = 0; k < n; ++k) {
+        float reach = -std::fabs(Dot(d, axes[k]));
+        for (int i = 0; i < 3; ++i)
+            reach += std::fabs(Dot(a.axis[i], axes[k])) * a.half[i] + std::fabs(Dot(b.axis[i], axes[k])) * b.half[i];
+        V3 flat = Flatten(axes[k], up);
+        float share = Len(flat);
+        if (share < 0.3f) {
+            if (reach <= 0)
+                return reach;
+            continue;
+        }
+        if (reach / share < least) {
+            least = reach / share;
+            normal = flat * ((Dot(d, axes[k]) < 0 ? -1.0f : 1.0f) / share);
+        }
+    }
+    return least;
+}
+
+inline V3 CylinderNormal(const OBox& b, const V3& base, const V3& up) {
+    V3 out = Flatten(b.center - base, up);
+    V3 nearest = Flatten(ClosestPoint(b, base + up * Dot(b.center - base, up)) - base, up);
+    return Norm(Dot(nearest, nearest) > 1e-6f ? nearest : out, V3{});
+}
+
+inline V3 CylinderGlance(const OBox& b, const V3& step, const V3& base, const V3& up) {
+    V3 normal = CylinderNormal(b, base, up), dir = Norm(Flatten(step, up), V3{}), side = Cross(dir, up);
+    if (Dot(normal, dir) > -0.9f)
+        return normal;
+    float half = 0;
+    for (int i = 0; i < 3; ++i)
+        half += std::fabs(Dot(b.axis[i], side)) * b.half[i];
+    float off = Clamp(Dot(base - b.center, side) / std::fmax(half, 1e-3f), -0.7f, 0.7f);
+    return dir * -std::sqrt(1.0f - off * off) - side * off;
+}
+
+inline V3 OBoxGlance(const OBox& a, const OBox& b, const V3& step, const V3& up, const V3& normal) {
+    V3 dir = Norm(Flatten(step, up), V3{}), side = Cross(dir, up);
+    if (Dot(normal, dir) > -0.95f)
+        return normal;
+    float half = 0;
+    for (int i = 0; i < 3; ++i)
+        half += std::fabs(Dot(a.axis[i], side)) * a.half[i];
+    float off = Clamp(Dot(ClosestPoint(b, a.center) - a.center, side) / std::fmax(half, 1e-3f), -1, 1);
+    return std::fabs(off) < 0.6f ? normal : dir * -std::sqrt(1.0f - off * off) - side * off;
 }
 
 inline int SplitOBox(const OBox& b, OBox* out, int max) {

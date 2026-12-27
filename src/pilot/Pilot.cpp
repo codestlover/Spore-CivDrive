@@ -1,5 +1,6 @@
 
 #include "pilot/Pilot.hpp"
+#include "pilot/Motion.hpp"
 #include "render/Effect.hpp"
 #include "game/Game.hpp"
 #include "render/Overlay.hpp"
@@ -24,7 +25,7 @@ constexpr uint32_t kCursorDefault = 0x1002;
 constexpr uint32_t kCursorNone = 0x1001;
 
 constexpr uint32_t kCursorGoodieHut = 0x56e3a22;
-constexpr float kTurnRate = 1.7f, kMouseDegreesPerPixel = 0.25f;
+constexpr float kMouseDegreesPerPixel = 0.25f;
 constexpr float kEnterSeconds = 1.0f, kExitSeconds = 0.8f, kPilotVignette = 0.22f;
 constexpr DWORD kDoubleClickMs = 450, kDoubleShiftMs = 400;
 constexpr uint32_t kDrivenFrameColor = 0xffff2020;
@@ -32,6 +33,7 @@ constexpr DWORD kSkyNameDelayMs = 250;
 constexpr float kLookUpMax = 1.25f;
 constexpr float kClickSlop = 4.0f;
 constexpr float kMarkerScale = 0.7f;
+constexpr float kCruiseHeight = 70.0f, kAirClearance = 15.0f, kSqueeze = 0.12f, kHardRam = 0.15f, kRub = 0.05f;
 
 bool IsActionCursor(uint32_t id) {
     switch (id) {
@@ -52,7 +54,10 @@ struct State {
 
     V3 pos, vel;
     V3 fwd{0, 1, 0};
-    float speed = 0, maxSpeed = 12, turn = 1.7f, ground = 0, airAlt = 20, radius = 0, bank = 0, bound = 3;
+    float ground = 0, cruise = 0, bound = 3, probeSide = 1;
+    motion::Style style = motion::Style::Ground;
+    motion::Spec spec;
+    motion::Body body;
     V3 lf{0, 1, 0}, lu{0, 0, 1};
     bool transposed = false;
 
@@ -94,10 +99,8 @@ struct State {
 
     float arrowAngle = -vm::kPi / 2;
 
-    V3 tiltUp{0, 0, 1};
-    float smoothR = 0, pitchDyn = 0, rollDyn = 0, lastSpeed = 0, time = 0, animSpeed = 0;
+    float time = 0, animSpeed = 0;
     float wet = 0, wetTimer = 0;
-    bool tiltInit = false;
 
     cGameData* dock = nullptr;
     DWORD dockTick = 0;
@@ -218,7 +221,7 @@ void InitAxes() {
     V3 lu = vm::ToLocal(mc, up);
     float c[3] = {lu.x, lu.y, lu.z};
     int upAxis = bestAxis == 2 ? 1 : 2;
-    float upBest = -1, upSign = 1;
+    float upBest = std::fabs(c[upAxis]) * 2.0f, upSign = c[upAxis] < 0 ? -1.0f : 1.0f;
     for (int k = 0; k < 3; ++k)
         if (k != bestAxis && std::fabs(c[k]) > upBest) {
             upBest = std::fabs(c[k]);
@@ -230,10 +233,9 @@ void InitAxes() {
     S.fwd = vm::Norm(vm::Flatten(f, up), vm::Norm(vm::Flatten({0, 0, 1}, up), {1, 0, 0}));
 }
 
-vm::Q BuildOrientation(const V3& up, const V3& fwd, float bank) {
-    V3 u = bank != 0 ? vm::Rotate(up, fwd, bank) : up;
+vm::Q BuildOrientation(const V3& up, const V3& fwd) {
     vm::M3 a = vm::M3::FromRows(vm::Cross(S.lf, S.lu), S.lf, S.lu);
-    vm::M3 b = vm::M3::FromRows(vm::Norm(vm::Cross(fwd, u)), fwd, u);
+    vm::M3 b = vm::M3::FromRows(vm::Norm(vm::Cross(fwd, up)), fwd, up);
     vm::M3 m = vm::Mul(vm::Transposed(a), b);
     if (S.transposed)
         m = vm::Transposed(m);
@@ -244,33 +246,73 @@ V3 Ground(const V3& p) {
     return S.loco == kVehicleLand ? vm::Norm(p) * game::HeightAt(p) : game::ToSurface(p);
 }
 
-void InitMotion() {
+float Height(const V3& p) {
+    float r = vm::Len(Ground(p));
+    return std::isfinite(r) ? r : S.body.rest - S.ground;
+}
+
+motion::Style StyleOf(cVehicle* v, float height) {
+    uint32_t hint = v->mLocomotionHint;
+    if (v->mLocomotion == kVehicleWater)
+        return motion::Style::Ship;
+    if (v->mLocomotion == kVehicleAir)
+        return hint & 1 ? motion::Style::Flat : (hint & 2 ? motion::Style::Copter : motion::Style::Plane);
+    return !(hint & 4) && height > 1.5f ? motion::Style::Hover : motion::Style::Ground;
+}
+
+void RefreshSpec() {
+    S.style = StyleOf(S.veh, S.ground);
+    float top = S.veh->mStandardSpeed, turn = S.veh->mTurnRate;
+    if (!(top >= 3.0f && top < 500.0f))
+        top = S.loco == kVehicleAir ? 22.0f : (S.loco == kVehicleWater ? 12.0f : 14.0f);
+    if (top == S.spec.top && S.style == S.spec.style)
+        return;
+    S.spec = motion::SpecFor(S.style, top, S.bound);
+    float native = S.loco == kVehicleLand ? vm::kPi : vm::kPi / 2;
+    if (turn > 0.1f && turn < native)
+        S.spec.yaw *= std::fmax(turn / native, 0.4f);
+}
+
+void SyncMotion() {
     S.pos = game::Position(S.sp);
     S.vel = {0, 0, 0};
-    float r = vm::Len(S.pos);
-    float sr = vm::Len(Ground(S.pos));
-    S.radius = r;
+    V3 up = vm::Norm(S.pos), dir = game::Direction(S.sp);
+    if (vm::Finite(dir) && vm::Len(vm::Flatten(dir, up)) > 0.1f)
+        S.fwd = vm::Norm(vm::Flatten(dir, up), S.fwd);
+    vm::M3 m = vm::ToMatrix(game::Orientation(S.sp));
+    V3 bodyUp = vm::Norm(vm::ToWorld(S.transposed ? vm::Transposed(m) : m, S.lu), up);
+    S.body = motion::Body{};
+    S.body.r = S.body.rest = vm::Len(S.pos);
+    S.body.up = vm::Finite(bodyUp) && vm::Dot(bodyUp, up) > 0.1f ? bodyUp : up;
+    if (motion::Flies(S.style)) {
+        S.body.pitch = std::asin(vm::Clamp(-vm::Dot(S.body.up, S.fwd), -1, 1));
+        S.body.roll = std::asin(vm::Clamp(vm::Dot(S.body.up, vm::Cross(S.fwd, up)), -1, 1));
+    }
+}
+
+void HoldMotion() {
+    float r = S.body.r;
+    V3 up = S.body.up;
+    S.body = motion::Body{};
+    S.body.r = S.body.rest = r;
+    S.body.up = up;
+}
+
+void InitMotion() {
+    S.pos = game::Position(S.sp);
+    float r = vm::Len(S.pos), surface = vm::Len(Ground(S.pos)), water = game::WaterLevel();
     S.ground = 0;
     if (S.loco == kVehicleLand)
-        S.ground = vm::Clamp(r - sr, -1.0f, 4.0f);
+        S.ground = vm::Clamp(r - surface, -1.0f, 4.0f);
     else if (S.loco == kVehicleWater)
-        S.ground = vm::Clamp(r - sr, -2.0f, 2.0f);
+        S.ground = vm::Clamp(r - surface, -2.0f, 2.0f);
     else
-        S.airAlt = vm::Clamp(r - sr, 8.0f, 150.0f);
-    float std = S.veh->mStandardSpeed, des = S.veh->mDesiredSpeed;
-    float base = std > des ? std : des;
-    if (!(base >= 3.0f && base < 500.0f))
-        base = S.loco == kVehicleAir ? 22.0f : (S.loco == kVehicleWater ? 12.0f : 14.0f);
-    S.maxSpeed = base;
-    S.turn = kTurnRate * (S.loco == kVehicleWater ? 0.8f : (S.loco == kVehicleAir ? 0.85f : 1.0f));
-    S.speed = 0;
-    S.bank = 0;
+        S.cruise = water > 0 ? vm::Clamp(r - water, 20.0f, kCruiseHeight) : vm::Clamp(r - surface, 8.0f, 150.0f);
     S.bound = vm::Clamp(game::BoundingRadius(S.sp), 1.0f, 20.0f);
-    S.tiltInit = false;
+    S.spec.top = 0;
+    RefreshSpec();
+    SyncMotion();
     S.wet = S.wetTimer = 0;
-    S.smoothR = r;
-    S.pitchDyn = S.rollDyn = 0;
-    S.lastSpeed = 0;
     S.dock = nullptr;
 }
 
@@ -309,11 +351,34 @@ bool ShipStepBlocked(const V3& from, const V3& to) {
     return game::IsInWater(to) ? false : game::HeightAt(to) >= game::HeightAt(from);
 }
 
-bool Blocked(const V3& from, const V3& to, cVehicle** hit = nullptr) {
-    if (game::VehicleStepBlocked(S.veh, from, to, S.transposed, hit))
+V3 ShoreNormal(const V3& from, const V3& to) {
+    const float d = 3.0f;
+    V3 up = vm::Norm(to);
+    V3 dir = vm::Norm(vm::Flatten(to - from, up), S.fwd), side = vm::Cross(dir, up);
+    V3 nose = to + dir * (S.bound * 0.5f);
+    float along = game::HeightAt(nose + dir * d) - game::HeightAt(nose - dir * d);
+    float across = game::HeightAt(nose + side * d) - game::HeightAt(nose - side * d);
+    V3 rise = dir * along + side * across;
+    return vm::Finite(rise) ? vm::Norm(rise * -1.0f, V3{}) : V3{};
+}
+
+struct Obstacle {
+    cVehicle* vehicle = nullptr;
+    V3 normal;
+};
+
+bool Blocked(const V3& from, const V3& to, Obstacle* hit = nullptr) {
+    Obstacle met;
+    if (!hit)
+        hit = &met;
+    *hit = Obstacle{};
+    if (game::VehicleStepBlocked(S.veh, from, to, S.transposed, &hit->vehicle, &hit->normal))
         return true;
-    if (S.loco == kVehicleLand && CityBlocks(from, to))
+    V3 city;
+    if (S.loco == kVehicleLand && CityBlocks(from, to, &city)) {
+        hit->normal = vm::Norm(vm::Flatten(from - city, vm::Norm(from)), V3{});
         return true;
+    }
     if (S.loco != kVehicleLand && S.loco != kVehicleWater)
         return false;
     float len = vm::Len(to - from);
@@ -323,23 +388,25 @@ bool Blocked(const V3& from, const V3& to, cVehicle** hit = nullptr) {
     V3 a = from;
     for (int i = 1; i <= n; ++i) {
         V3 b = vm::Lerp(from, to, float(i) / float(n));
-        if (S.loco == kVehicleWater && ShipStepBlocked(a, b))
+        if (S.loco == kVehicleWater && ShipStepBlocked(a, b)) {
+            hit->normal = ShoreNormal(a, b);
             return true;
-        if (game::SceneryStepBlocked(S.veh, a, b, S.transposed))
+        }
+        if (game::SceneryStepBlocked(S.veh, a, b, S.transposed, &hit->normal))
             return true;
         a = b;
     }
     return false;
 }
 
-constexpr DWORD kTouchGapMs = 350, kGrindMs = 1200, kPushRamMs = 2000, kRamWindowMs = 12000, kRetreatMs = 2000,
-                kVoiceMs = 5000, kForgetMs = 20000;
+constexpr DWORD kTouchGapMs = 350, kGrindMs = 1200, kPushRamMs = 2000, kRamMs = 1000, kRamWindowMs = 12000,
+                kRetreatMs = 2000, kVoiceMs = 5000, kForgetMs = 20000;
 constexpr int kRamsForAttack = 3;
 constexpr float kTouchDamage = 0.02f;
 
 struct Contact {
     cVehicle* other = nullptr;
-    DWORD seen = 0, hit = 0, retreat = 0, ram = 0;
+    DWORD seen = 0, hit = 0, retreat = 0, ram = 0, push = 0;
     DWORD rams[kRamsForAttack] = {};
     int nextRam = 0;
 };
@@ -347,7 +414,7 @@ struct Contact {
 struct Contacts {
     Contact list[16];
     cVehicle* pending[8] = {};
-    bool pendingRam[8] = {};
+    bool pendingRam[8] = {}, pendingHard[8] = {};
     int pendingCount = 0;
     DWORD voice = 0;
 } C;
@@ -359,19 +426,21 @@ void CrewCallsIn(DWORD now) {
     }
 }
 
-void NoteContact(cVehicle* other, bool ram) {
+void NoteContact(cVehicle* other, bool ram, bool hard = true) {
     if (!other || other == S.veh)
         return;
     for (int i = 0; i < C.pendingCount; ++i)
         if (C.pending[i] == other) {
             C.pendingRam[i] |= ram;
+            C.pendingHard[i] |= ram && hard;
             return;
         }
     if (C.pendingCount == 8)
         return;
     other->AddRef();
     C.pending[C.pendingCount] = other;
-    C.pendingRam[C.pendingCount++] = ram;
+    C.pendingRam[C.pendingCount] = ram;
+    C.pendingHard[C.pendingCount++] = ram && hard;
 }
 
 Contact* FindContact(cVehicle* other) {
@@ -413,15 +482,17 @@ void Collide(cVehicle* other, Contact& c, bool attack, DWORD now) {
     }
 }
 
-void Touch(cVehicle* other, bool ram, DWORD now) {
+void Touch(cVehicle* other, bool ram, bool hard, DWORD now) {
     Contact& c = *FindContact(other);
     bool fresh = now - c.seen > kTouchGapMs;
     c.seen = now;
+    if (ram)
+        c.push = now;
     game::CollisionScrape(other, game::ContactPoint(S.veh, other, S.transposed));
     if (!fresh && now - c.hit < kGrindMs)
         return;
     c.hit = now;
-    ram = ram && (fresh || now - c.ram >= kPushRamMs);
+    ram = c.push && now - c.push <= kTouchGapMs && now - c.ram >= (fresh && hard ? kRamMs : kPushRamMs);
     if (ram) {
         c.ram = now;
         c.rams[c.nextRam++ % kRamsForAttack] = now;
@@ -436,8 +507,9 @@ void ProcessContacts() {
     DWORD now = Now();
     for (int i = 0; i < C.pendingCount; ++i) {
         cVehicle* other = C.pending[i];
-        if (S.mode == Mode::Active && !S.cinematic && S.veh && game::VehicleAlive(S.veh) && game::VehicleAlive(other))
-            Touch(other, C.pendingRam[i], now);
+        if ((S.mode == Mode::Active || S.mode == Mode::Entering) && !S.cinematic && S.veh &&
+            game::VehicleAlive(S.veh) && game::VehicleAlive(other))
+            Touch(other, C.pendingRam[i], C.pendingHard[i], now);
         other->Release();
     }
     C.pendingCount = 0;
@@ -481,144 +553,251 @@ void ClearContacts() {
         }
 }
 
-void Drive(float dt) {
-    V3 pos = S.pos;
-    V3 up = vm::Norm(pos);
-    S.fwd = vm::Norm(vm::Flatten(S.fwd, up), vm::Norm(vm::Flatten({0, 0, 1}, up), {1, 0, 0}));
-    V3 next = pos;
+motion::Keys ReadKeys() {
+    motion::Keys keys;
+    if (game::GameHasFocus()) {
+        keys.throttle = float((Down('W') || Down(VK_UP)) ? 1 : 0) - float((Down('S') || Down(VK_DOWN)) ? 1 : 0);
+        keys.steer = float((Down('D') || Down(VK_RIGHT)) ? 1 : 0) - float((Down('A') || Down(VK_LEFT)) ? 1 : 0);
+    }
+    return keys;
+}
 
-    if (dt > 0) {
-        bool focus = game::GameHasFocus();
-        float throttle = 0, steer = 0;
-        if (focus) {
-            throttle = float((Down('W') || Down(VK_UP)) ? 1 : 0) - float((Down('S') || Down(VK_DOWN)) ? 1 : 0);
-            steer = float((Down('D') || Down(VK_RIGHT)) ? 1 : 0) - float((Down('A') || Down(VK_LEFT)) ? 1 : 0);
-        }
-        float limit = S.maxSpeed * (1.0f - 0.75f * S.wet);
-        float target = throttle > 0 ? limit : (throttle < 0 ? -limit * 0.5f : 0.0f);
-        float rate =
-            (std::fabs(target) > std::fabs(S.speed) && target * S.speed >= 0) ? S.maxSpeed * 1.4f : S.maxSpeed * 2.6f;
-        if (S.speed < target)
-            S.speed = S.speed + rate * dt > target ? target : S.speed + rate * dt;
-        else if (S.speed > target)
-            S.speed = S.speed - rate * dt < target ? target : S.speed - rate * dt;
+float Footprint() {
+    return vm::Clamp(S.bound * 0.75f, 2.0f, 8.0f);
+}
 
-        float moving = vm::Clamp(std::fabs(S.speed) / (S.maxSpeed * 0.35f), 0.0f, 1.0f);
-        float yaw = -steer * S.turn * (0.55f + 0.45f * moving) * dt;
-        if (S.speed < -0.1f)
-            yaw = -yaw;
-        S.fwd = vm::Norm(vm::Rotate(S.fwd, up, yaw), S.fwd);
+motion::Surroundings Feel(const motion::Keys& keys, float dt, float& reach) {
+    motion::Surroundings around;
+    around.grip = S.body.grip;
+    reach = 1;
+    if (S.loco != kVehicleLand)
+        return around;
+    float slow = 0.01f * S.spec.top, d = Footprint();
+    bool back = S.body.ahead < -slow || (S.body.ahead <= slow && keys.throttle < 0);
+    float grade = (Height(S.pos + S.fwd * (back ? -d : d)) - Height(S.pos)) / d;
+    grade = vm::Clamp(grade, -motion::kSteepest, motion::kSteepest);
+    S.body.grade += (grade - S.body.grade) * vm::Approach(dt, 0.1f);
+    float dry = 1.0f - S.wet;
+    around.grade = S.body.grade * dry;
+    around.limit = std::fmin(motion::SlopeLimit(around.grade), 1.0f - 0.75f * S.wet);
+    reach = vm::Lerp(1.0f, motion::SlopeReach(std::fmax(grade, S.body.grade)), S.body.grip * dry);
+    return around;
+}
 
-        V3 step = S.fwd * (S.speed * dt);
-        if (vm::Len(step) > 1e-5f) {
-            V3 cand = pos + step;
-            cVehicle* hit = nullptr;
-            if (!Blocked(pos, cand, &hit)) {
-                next = cand;
-            } else {
-                if (hit)
-                    NoteContact(hit, true);
-                bool moved = false;
-                V3 c;
-                if (S.loco == kVehicleLand && CityBlocks(pos, cand, &c)) {
-                    V3 n = vm::Norm(vm::Flatten(pos - c, up));
-                    V3 slide = step - n * std::fmin(0.0f, vm::Dot(step, n));
-                    V3 c2 = pos + slide;
-                    if (vm::Len(slide) > 1e-5f && !Blocked(pos, c2)) {
-                        next = c2;
-                        moved = true;
-                    }
-                }
-                const float tries[4] = {0.6f, -0.6f, 1.2f, -1.2f};
-                for (int i = 0; i < 4 && !moved; ++i) {
-                    V3 dir = vm::Rotate(S.fwd, up, tries[i]);
-                    V3 c2 = pos + dir * (S.speed * dt * std::cos(tries[i]));
-                    if (!Blocked(pos, c2)) {
-                        next = c2;
-                        moved = true;
-                    }
-                }
-                if (!moved)
-                    S.speed = 0;
+V3 Swing(const V3& pos, const V3& up, V3& fwd) {
+    float angle = std::atan2(vm::Dot(vm::Cross(S.fwd, fwd), up), vm::Dot(S.fwd, fwd));
+    V3 push;
+    cVehicle* hit = nullptr;
+    float depth = std::fabs(angle) < 1e-5f ? 0.0f : game::TurnContact(S.veh, pos, angle, S.transposed, push, &hit);
+    if (!(depth > 0))
+        return pos;
+    if (hit)
+        NoteContact(hit, false);
+    if (!Blocked(pos, pos + push))
+        return pos + push;
+    if (depth < kSqueeze * S.bound)
+        return pos;
+    fwd = S.fwd;
+    S.body.yawRate = 0;
+    return pos;
+}
+
+V3 ProbeNormal(const V3& at, const V3& rest, const V3& up) {
+    for (float angle : {0.35f, 0.7f, 1.05f, 1.4f})
+        for (float side : {S.probeSide, -S.probeSide}) {
+            V3 along = vm::Rotate(rest, up, angle * side) * std::cos(angle);
+            if (!Blocked(at, at + along)) {
+                S.probeSide = side;
+                return vm::Norm(along - rest, V3{});
             }
         }
-        S.animSpeed = std::fmax(std::fabs(S.speed), std::fabs(yaw) / dt * S.bound * 0.5f);
-    } else {
-        S.animSpeed = 0;
-    }
+    return {};
+}
 
-    V3 nUp = vm::Norm(next);
-    V3 right = vm::Norm(vm::Cross(S.fwd, nUp), {1, 0, 0});
-    float sr = vm::Len(Ground(next));
-    float r;
-    V3 bodyUp = nUp;
-    S.time += dt;
-    if (S.loco == kVehicleAir) {
-        if (dt > 0) {
-            float want = sr + S.airAlt;
-            S.radius += (want - S.radius) * vm::Approach(dt, 0.4f);
-            float steer = (game::GameHasFocus() ? float((Down('D') || Down(VK_RIGHT)) ? 1 : 0) -
-                                                      float((Down('A') || Down(VK_LEFT)) ? 1 : 0)
-                                                : 0.0f);
-            float bankWant = steer * 0.35f * vm::Clamp(std::fabs(S.speed) / S.maxSpeed, 0.2f, 1.0f);
-            S.bank += (bankWant - S.bank) * vm::Approach(dt, 0.25f);
-        }
-        r = S.radius < sr + 3.0f ? sr + 3.0f : S.radius;
-        S.radius = r;
-        bodyUp = vm::Rotate(nUp, S.fwd, S.bank);
-    } else {
-        float d = vm::Clamp(S.bound * 0.75f, 1.0f, 8.0f);
-        V3 pF = Ground(next + S.fwd * d), pB = Ground(next - S.fwd * d);
-        V3 pR = Ground(next + right * d), pL = Ground(next - right * d);
-        float avg = (sr * 2 + vm::Len(pF) + vm::Len(pB) + vm::Len(pR) + vm::Len(pL)) / 6.0f;
-        V3 n = vm::Norm(vm::Cross(pR - pL, pF - pB), nUp);
-        if (S.loco == kVehicleWater || vm::Dot(n, nUp) < 0.45f)
-            n = nUp;
-        if (!S.tiltInit) {
-            S.tiltUp = n;
-            S.smoothR = avg + S.ground;
-            S.tiltInit = true;
-        }
-        float k = dt > 0 ? vm::Approach(dt, 0.12f) : 0.0f;
-        S.tiltUp = vm::Norm(vm::Lerp(S.tiltUp, n, k), nUp);
-        S.smoothR += (avg + S.ground - S.smoothR) * (dt > 0 ? vm::Approach(dt, 0.07f) : 0.0f);
-        r = S.smoothR < sr + S.ground - 0.25f ? sr + S.ground - 0.25f : S.smoothR;
-        if (dt > 0) {
-            float accel = (S.speed - S.lastSpeed) / dt;
-            float pitchWant = vm::Clamp(-accel * 0.0035f, -0.06f, 0.06f);
-            float steer = (game::GameHasFocus() ? float((Down('D') || Down(VK_RIGHT)) ? 1 : 0) -
-                                                      float((Down('A') || Down(VK_LEFT)) ? 1 : 0)
-                                                : 0.0f);
-            float rollWant = vm::Clamp(steer * std::fabs(S.speed) / S.maxSpeed * 0.06f, -0.06f, 0.06f);
-            S.pitchDyn += (pitchWant - S.pitchDyn) * vm::Approach(dt, 0.18f);
-            S.rollDyn += (rollWant - S.rollDyn) * vm::Approach(dt, 0.18f);
-        }
-        bodyUp = S.tiltUp;
-        if (S.loco == kVehicleWater) {
-            bodyUp = vm::Rotate(bodyUp, S.fwd, 0.025f * std::sin(S.time * 1.3f));
-            bodyUp = vm::Rotate(bodyUp, right, 0.018f * std::sin(S.time * 0.9f + 1.0f));
-            r += 0.12f * std::sin(S.time * 1.7f);
-        }
-        bodyUp = vm::Rotate(bodyUp, right, S.pitchDyn);
-        bodyUp = vm::Rotate(bodyUp, S.fwd, S.rollDyn);
-    }
-    S.lastSpeed = S.speed;
-    next = nUp * r;
-    if (!vm::Finite(next))
-        next = pos;
-    S.fwd = vm::Norm(vm::Flatten(S.fwd, nUp), S.fwd);
-    S.vel = dt > 0 ? (next - pos) * (1.0f / dt) : V3{0, 0, 0};
-    S.pos = next;
+V3 VelocityOf(cVehicle* v) {
+    V3 velocity{v->mVelocity.x, v->mVelocity.y, v->mVelocity.z};
+    return vm::Finite(velocity) ? velocity : V3{};
+}
 
-    V3 bodyFwd = vm::Norm(vm::Flatten(S.fwd, bodyUp), S.fwd);
-    game::RawSetPosition(S.sp, next);
-    game::RawSetOrientation(S.sp, BuildOrientation(bodyUp, bodyFwd, 0.0f));
+V3 Advance(V3 at, V3 rest, V3& velocity, const V3& up) {
+    V3 before;
+    for (int pass = 0; pass < 3 && vm::Len(rest) > 1e-5f; ++pass) {
+        Obstacle hit;
+        if (!Blocked(at, at + rest, &hit))
+            return at + rest;
+        if (pass && !Blocked(at, at + rest - before * 0.002f))
+            return at + rest - before * 0.002f;
+        float free = 0, stop = 1;
+        for (int i = 0; i < 5 && vm::Len(rest) * (stop - free) > 0.02f; ++i) {
+            float mid = (free + stop) * 0.5f;
+            Obstacle nearer;
+            if (Blocked(at, at + rest * mid, &nearer)) {
+                stop = mid;
+                hit = nearer;
+            } else {
+                free = mid;
+            }
+        }
+        at += rest * free;
+        rest = rest * (1.0f - free);
+        V3 normal = hit.normal;
+        if (!(vm::Dot(normal, rest) < 0) || vm::Dot(normal, before) > 0.995f)
+            normal = ProbeNormal(at, rest, up);
+        if (!pass)
+            S.body.wall = normal;
+        S.body.touch = 1;
+        V3 leaving;
+        bool slides = vm::Dot(normal, normal) > 0.5f;
+        if (hit.vehicle) {
+            leaving = normal * std::fmin(0.0f, vm::Dot(VelocityOf(hit.vehicle), normal));
+            float into = -vm::Dot(velocity - leaving, normal), speed = vm::Len(velocity), slow = 0.1f * S.spec.top;
+            bool hard = into > kHardRam * S.spec.top, rubs = slides && speed > slow && into < kRub * speed;
+            NoteContact(hit.vehicle, hard || (!rubs && vm::Len(leaving) < slow), hard);
+        }
+        velocity = slides ? leaving + motion::Deflect(velocity - leaving, normal) : V3{};
+        rest = slides ? motion::Deflect(rest, normal) : V3{};
+        if (pass && vm::Dot(rest, before) < -0.02f * vm::Len(rest)) {
+            velocity = {};
+            return at;
+        }
+        if (vm::Dot(rest, rest) > 1e-10f)
+            rest += normal * 0.002f;
+        before = normal;
+    }
+    return at;
+}
+
+void RideOver(const V3& next, const V3& up, const V3& right, float reach, float dt) {
+    auto& b = S.body;
+    float here = Height(next), sag = S.style == motion::Style::Hover ? S.ground * 0.5f : motion::kSag;
+    if (S.loco == kVehicleWater) {
+        motion::Settle(b, S.spec, here + S.ground, 0, here + S.ground - sag, up, up, dt);
+        return;
+    }
+    float d = Footprint();
+    V3 at[4] = {next + S.fwd * d, next - S.fwd * d, next + right * d, next - right * d};
+    float h[4];
+    for (int i = 0; i < 4; ++i) {
+        h[i] = Height(at[i]);
+        at[i] = vm::Norm(at[i]) * h[i];
+    }
+    float rest = (here * 2 + h[0] + h[1] + h[2] + h[3]) / 6.0f + S.ground;
+    float ahead = vm::Clamp((h[0] - h[1]) / (2 * d), -motion::kSteepest, motion::kSteepest);
+    float side = vm::Clamp((h[2] - h[3]) / (2 * d), -motion::kSteepest, motion::kSteepest);
+    V3 normal = vm::Norm(vm::Cross(at[2] - at[3], at[0] - at[1]), up);
+    motion::Settle(b, S.spec, rest, (b.ahead * ahead + b.side * side) * reach, here + S.ground - sag, normal, up, dt);
+}
+
+float CruiseRadius(const V3& p) {
+    float surface = Height(p), water = game::WaterLevel();
+    return std::fmax((water > 0 ? water : surface) + S.cruise, surface + std::fmin(kAirClearance, S.cruise));
+}
+
+motion::Skyline LookAhead(const V3& pos, const V3& velocity) {
+    motion::Skyline sky;
+    sky.here = CruiseRadius(pos);
+    const float ahead[3] = {0.6f, 1.4f, 2.6f};
+    for (int i = 0; i < 3; ++i) {
+        sky.when[i] = ahead[i];
+        float half = S.body.yawRate * ahead[i] * 0.5f, chord = std::fabs(half) > 0.01f ? std::sin(half) / half : 1.0f;
+        sky.there[i] = CruiseRadius(pos + vm::Rotate(velocity, vm::Norm(pos), half) * (ahead[i] * chord));
+    }
+    return sky;
+}
+
+void WritePose(const V3& up, const V3& right) {
+    V3 bodyUp = motion::Flies(S.style) ? up : S.body.up;
+    if (S.style == motion::Style::Ship) {
+        bodyUp = vm::Rotate(bodyUp, S.fwd, 0.025f * std::sin(S.time * 1.3f));
+        bodyUp = vm::Rotate(bodyUp, right, 0.018f * std::sin(S.time * 0.9f + 1.0f));
+    }
+    bodyUp = vm::Rotate(bodyUp, right, S.body.pitch);
+    bodyUp = vm::Rotate(bodyUp, S.fwd, S.body.roll);
+    game::RawSetPosition(S.sp, S.pos);
+    game::RawSetOrientation(S.sp, BuildOrientation(bodyUp, vm::Norm(vm::Flatten(S.fwd, bodyUp), S.fwd)));
     S.veh->mVelocity.x = S.vel.x;
     S.veh->mVelocity.y = S.vel.y;
     S.veh->mVelocity.z = S.vel.z;
-    S.veh->mIdlePosition.x = next.x;
-    S.veh->mIdlePosition.y = next.y;
-    S.veh->mIdlePosition.z = next.z;
+    S.veh->mIdlePosition.x = S.pos.x;
+    S.veh->mIdlePosition.y = S.pos.y;
+    S.veh->mIdlePosition.z = S.pos.z;
+}
+
+void Drive(float dt) {
+    auto& b = S.body;
+    V3 pos = S.pos, up = vm::Norm(pos);
+    S.fwd = vm::Norm(vm::Flatten(S.fwd, up), vm::Norm(vm::Flatten({0, 0, 1}, up), {1, 0, 0}));
+    S.vel = {0, 0, 0};
+    S.animSpeed = 0;
+    if (!(dt > 0)) {
+        WritePose(up, vm::Cross(S.fwd, up));
+        return;
+    }
+    RefreshSpec();
+    motion::Keys keys = ReadKeys();
+    float reach = 1;
+    motion::Surroundings around = Feel(keys, dt, reach);
+    motion::Skyline sky;
+    if (motion::Flies(S.style)) {
+        sky = LookAhead(pos, S.fwd * b.ahead + vm::Cross(S.fwd, up) * b.side);
+        float need = motion::ClimbNeeded(sky, b.r, 0), most = motion::kClimbMax * S.spec.top;
+        around.limit = need > most ? std::fmax(most / need, 0.1f) : 1.0f;
+    }
+
+    if (b.touch > 0.05f && !Blocked(pos, pos - b.wall * 0.4f))
+        b.touch = 0;
+    float before = b.ahead;
+    V3 fwd = S.fwd;
+    V3 path = motion::Travel(b, S.spec, keys, around, up, fwd, dt);
+    V3 wanted = fwd * b.ahead + vm::Cross(fwd, up) * b.side, velocity = wanted;
+    V3 next = Advance(Swing(pos, up, fwd), path * reach, velocity, up);
+    V3 right = vm::Cross(fwd, up);
+    b.ahead = vm::Dot(velocity, fwd);
+    b.side = vm::Dot(velocity, right);
+    b.accel = (b.ahead - before) / dt;
+    motion::Impact(b, S.spec, wanted - velocity, fwd, right, dt);
+    S.time += dt;
+
+    V3 nUp = vm::Norm(next);
+    S.fwd = vm::Norm(vm::Flatten(fwd, nUp), fwd);
+    right = vm::Cross(S.fwd, nUp);
+    if (motion::Flies(S.style))
+        motion::Cruise(b, S.spec, sky, Height(next) + vm::Clamp(S.bound, 3.0f, 12.0f), dt);
+    else
+        RideOver(next, nUp, right, reach, dt);
+    V3 moved = nUp * b.r;
+    if (!vm::Finite(moved) || !std::isfinite(b.ahead + b.side + b.yawRate + b.climb + b.pitch + b.roll) ||
+        !vm::Finite(b.up)) {
+        SyncMotion();
+        return;
+    }
+    S.pos = moved;
+    S.vel = vm::Flatten(next - pos, nUp) * (1.0f / dt) + nUp * b.climb;
+    float speed = vm::Len(S.vel), most = S.spec.top * 1.5f;
+    bool wedged = b.wedged >= motion::kWedged && speed < 0.1f * S.spec.top;
+    if (speed < 0.1f || wedged)
+        S.vel = {0, 0, 0};
+    else if (speed > most)
+        S.vel = S.vel * (most / speed);
+    S.animSpeed = std::fmax(wedged ? 0.0f : std::fabs(b.ahead), std::fabs(b.yawRate) * S.bound * 0.5f);
+    WritePose(nUp, right);
+}
+
+void KeepRolling(const V3& velocity) {
+    if (vm::Finite(velocity))
+        S.body.ahead = vm::Clamp(vm::Dot(velocity, S.fwd), 0.0f, S.spec.top);
+}
+
+void Park() {
+    if (!S.lock || S.loco != kVehicleLand || !game::InCiv() || !game::PlanetReady() || !game::VehicleAlive(S.veh))
+        return;
+    V3 up = vm::Norm(S.pos), right = vm::Cross(S.fwd, up);
+    HoldMotion();
+    for (int i = 0; i < 40; ++i)
+        RideOver(S.pos, up, right, 1, 0.1f);
+    S.pos = up * S.body.r;
+    S.vel = {0, 0, 0};
+    WritePose(up, right);
 }
 
 void UpdateClaim() {
@@ -893,20 +1072,22 @@ void CancelTradeForManualDrive() {
     S.orderTarget = nullptr;
     S.fireTarget = nullptr;
     S.firing = false;
+    V3 rolling = VelocityOf(S.veh);
     game::ClearOrders(S.veh);
-    S.pos = game::Position(S.sp);
-    S.speed = 0;
-    S.vel = {0, 0, 0};
+    if (S.raidDocking) {
+        SyncMotion();
+        KeepRolling(rolling);
+    }
     S.raidDocking = false;
     S.lock = S.sp;
     game::StopMovement(S.sp);
 }
 
 bool RaidDocking() {
-    bool want = false;
-    if (S.mode == Mode::Active) {
-        bool hands = game::GameHasFocus() && (Down('W') || Down('A') || Down('S') || Down('D') || Down(VK_UP) ||
-                                              Down(VK_DOWN) || Down(VK_LEFT) || Down(VK_RIGHT));
+    bool want = false, hands = false;
+    if (S.mode == Mode::Active || S.raidDocking) {
+        hands = game::GameHasFocus() && (Down('W') || Down('A') || Down('S') || Down('D') || Down(VK_UP) ||
+                                         Down(VK_DOWN) || Down(VK_LEFT) || Down(VK_RIGHT));
         if (hands)
             CancelTradeForManualDrive();
         cGameData* live = game::CurrentOrderTarget(S.veh);
@@ -928,14 +1109,14 @@ bool RaidDocking() {
         S.raidDocking = want;
         S.lock = want ? nullptr : S.sp;
         if (!want) {
-            S.pos = game::Position(S.sp);
-            S.speed = 0;
+            SyncMotion();
+            if (hands)
+                KeepRolling(VelocityOf(S.veh));
         }
     }
     if (S.raidDocking) {
-        S.pos = game::Position(S.sp);
-        S.vel = {S.veh->mVelocity.x, S.veh->mVelocity.y, S.veh->mVelocity.z};
-        S.speed = 0;
+        SyncMotion();
+        S.vel = VelocityOf(S.veh);
     }
     return S.raidDocking;
 }
@@ -1070,7 +1251,7 @@ void UpdateOrbit(float dt) {
                 S.camPitch = vm::Clamp(S.camPitch + dy * k, -kLookUpMax, 1.35f);
             }
         }
-    } else if (S.mode == Mode::Active && S.speed > S.maxSpeed * 0.25f) {
+    } else if (S.mode == Mode::Active && (S.raidDocking || S.body.ahead > S.spec.top * 0.25f)) {
         S.camYaw *= std::exp(-dt / 1.4f);
     }
     if (S.wheel) {
@@ -1108,6 +1289,9 @@ game::CamXf PilotCamera(float dt) {
     } else {
         S.camPos = vm::Lerp(S.camPos, want, vm::Approach(dt, 0.08f));
         S.camTarget = vm::Lerp(S.camTarget, aim, vm::Approach(dt, 0.035f));
+        s = vm::Len(game::ToSurface(S.camPos)) + 1.0f;
+        if (vm::Len(S.camPos) < s)
+            S.camPos = vm::Norm(S.camPos) * s;
     }
     game::CamXf xf;
     xf.pos = S.camPos;
@@ -1171,6 +1355,7 @@ void Unlock() {
     S.uiOrder = nullptr;
     S.ownAct = false;
     S.animSpeed = 0;
+    S.body = motion::Body{};
     ClearContacts();
     game::WantCityRolloverHidden(false);
     overlay::Clear();
@@ -1197,6 +1382,7 @@ void Enter(cVehicle* v) {
     } else {
         start = S.last;
         haveStart = S.haveLast;
+        Park();
         Unlock();
     }
     S.veh = v;
@@ -1204,10 +1390,12 @@ void Enter(cVehicle* v) {
     S.sp = game::Spatial(v);
     S.loco = v->mLocomotion;
     S.purpose = v->mPurpose;
+    V3 rolling = VelocityOf(v);
     game::ClearOrders(v);
     game::StopMovement(S.sp);
     InitAxes();
     InitMotion();
+    KeepRolling(rolling);
     InitCamera();
     S.lock = S.sp;
     game::SelectOnly(S.sp);
@@ -1230,6 +1418,7 @@ void BeginExit(bool flight) {
         V3 up = vm::Norm(S.pos);
         game::PlanetCameraFlyTo(S.pos, vm::Rotate(S.fwd, up, S.camYaw), true);
     }
+    Park();
     Unlock();
     RestoreCursor();
     if (flight && S.haveLast && S.viewer) {
@@ -1273,7 +1462,8 @@ void StartCinematic() {
     S.orbit = false;
     S.hover = nullptr;
     S.hoverValid = false;
-    S.speed = 0;
+    if (S.lock)
+        HoldMotion();
     if (S.firing) {
         S.firing = false;
         S.fireTarget = nullptr;
@@ -1312,8 +1502,10 @@ bool UpdateCinematic() {
         S.shiftWas = Down(VK_SHIFT);
         S.lastShiftTick = 0;
     }
-    if (S.cinematic)
+    if (S.cinematic && S.lock)
         Drive(0);
+    else if (S.cinematic)
+        SyncMotion();
     return S.cinematic;
 }
 
@@ -1515,12 +1707,16 @@ void AfterCivUpdate(float realSeconds) {
     S.shiftWas = sh;
 
     game::SuppressAutoCombat(S.veh, true);
-    int simMs = game::ConvertDeltaMs(int(realDt * 1000.0f + 0.5f));
+    float simDt = realDt * float(game::ConvertDeltaMs(100)) / 100.0f;
     UpdateClaim();
+    V3 heading = S.fwd;
     if (!RaidDocking())
-        Drive(float(simMs) / 1000.0f);
+        Drive(simDt);
+    else
+        S.camYaw =
+            Wrap(S.camYaw - std::atan2(vm::Dot(vm::Cross(heading, S.fwd), vm::Norm(S.pos)), vm::Dot(heading, S.fwd)));
     ProcessContacts();
-    UpdateWater(float(simMs) / 1000.0f);
+    UpdateWater(simDt);
     if (S.hover && game::IsCityHall(S.hover))
         S.rolloverTick = Now();
     if (focus && Down(VK_LBUTTON) && game::OverCityRollover())

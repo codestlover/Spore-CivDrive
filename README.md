@@ -5,7 +5,7 @@ Third-person control of your own vehicles in the **Civilization stage** of *Spor
 your land vehicles, ships or aircraft and drive it yourself: the camera sits behind it, WASD drives, the mouse aims
 and fires. Everything the vehicle does still goes through the game's own rules, ranges and cursors.
 
-Current version: **1.0.17**. Download `CivDrive.sporemod` from the [Releases](../../releases) page.
+Current version: **1.0.18**. Download `CivDrive.sporemod` from the [Releases](../../releases) page.
 
 ## Controls
 
@@ -48,8 +48,9 @@ smaller **yellow copy** of it (the game's own icon, recoloured), pointing where 
   driven vehicle calls "taking fire" over the radio. An AI-driven vehicle that was hit backs off to a safe distance
   with a native move order, unless its empire is at war with you, dislikes you or is already attacking you. Your own
   vehicles keep the order they are carrying out; only idle ones make way. An AI vehicle driving into yours stops at
-  the contact or slides along its side. A single bump counts for no one; ramming the same vehicle again and again,
-  or keeping it pinned for about five seconds, is an attack by your empire, with the game's diplomatic consequences.
+  the contact or slides along its side. A single bump counts for no one, and neither does following a vehicle that
+  drives away from you; ramming the same vehicle again and again, or keeping it pinned for about five seconds, is an
+  attack by your empire, with the game's diplomatic consequences.
 
 - **Entering and leaving** is a smooth camera flight of about a second with a custom pixel shader
   (`shaders/transition_ps.hlsl`): a radial zoom blur, chromatic aberration, speed lines, a flash and a vignette. A
@@ -72,14 +73,27 @@ smaller **yellow copy** of it (the game's own icon, recoloured), pointing where 
   vehicle's trade/proposal order and returns manual control immediately. Releasing the key does not resume
   deliveries; select **Trade With City** again when you want to restart them. The trade agreement stays in place.
 - **Movement rules.** Land vehicles do not drive into cities (the walls and the gates and dock that stick out of
-  them). Ships stay in the water. At shores and walls the vehicle slides along the obstacle. Aircraft keep their
-  height over the ground and the water. The speed is the vehicle's native speed.
+  them). Ships stay in the water. Aircraft fly at the game's own cruising height and start to climb before high ground
+  reaches them. The top speed is the vehicle's native speed, on the flat and downhill alike.
+- **Weight and inertia.** Every kind of vehicle handles in its own way, scaled to its native speed and its size. The
+  throttle builds up, letting go of **W** coasts, and **S** brakes much harder before it reverses. Steering builds up
+  and fades instead of snapping, and a fast vehicle needs more room to turn. Ships and aircraft keep sliding for a
+  moment after the bow has turned. Hills slow land vehicles down but never stop them. Hovering land vehicles glide,
+  aircraft bank into turns and raise the nose to climb, helicopters dip it to accelerate, and aircraft that the game
+  itself never banks stay level.
+- **Obstacles take only the speed that goes into them.** At walls, shores, rocks and other vehicles the vehicle stops
+  at the contact and slides along with the speed that is left. While you hold **W** or **S** without steering, the
+  vehicle turns along the obstacle, unless you drive into it head-on. Clipping a vehicle or a rock with a corner costs
+  speed and lets you past. Turning beside another vehicle or a scattered rock pushes the hull off it instead of
+  through it.
 - **Land vehicles can drive into water.** They drive on along the sea floor, and the deeper the hull sinks, the
   slower they go and the harder and more often the water damages them (native drowning damage), from about 1% of
   their health per second at the wheels to about a quarter per second fully under. They can drive back out if they
   make it in time. The crew reports the danger over the radio.
-- **It drives on the ground**: the vehicle tilts with the slope, its height is smoothed and a light suspension dips
-  it when it speeds up or brakes and leans it in turns. Ships rock on the swell.
+- **It drives on the ground**: the vehicle tilts with the slope and rides on a suspension: the nose rises on the
+  throttle, dips on the brakes and after a hit, and the body leans out of turns. Hovering vehicles do the opposite:
+  they dip the nose to speed up and lean into turns. Over a sharp crest or a cliff edge a vehicle leaves the ground,
+  falls and lands on its suspension. Ships rock on the swell.
 - **Sound, animation and shadows as in normal play.** The game gets the vehicle's real velocity, so wheels and
   tracks turn, the engine sounds and dust, wakes and contrails appear. Wheels, legs and tentacles follow the driven
   speed, turn when the vehicle turns on the spot and hold their pose when it stops, instead of snapping back to the
@@ -89,7 +103,9 @@ smaller **yellow copy** of it (the game's own icon, recoloured), pointing where 
 - **The driven vehicle is marked in the vehicle list.** Its selection frame in the game's vehicle list glows red
   instead of the native yellow while you drive it, and turns yellow again when you leave it.
 - While you drive, the game does not move the vehicle itself (even the attack AI cannot drag it away), and after you
-  leave it stays where you left it. The city pop-up is hidden, except over a city hall, where it shows the city's
+  leave it stays where you left it. A vehicle taken over on the move keeps rolling. After the game has driven it for an
+  order (trade, a raid, a spice claim), you carry on from the heading and the height it has at that moment, and with a
+  movement key down also from its speed. The city pop-up is hidden, except over a city hall, where it shows the city's
   information as in normal play.
 - **Cinematics and the city editor keep working.** When the game plays a cinematic (a city capture, for example),
   opens the city editor or switches to another camera, it gets the camera, the sound and the controls back for that
@@ -208,10 +224,11 @@ and `--msvc-sdk PATH`, and reads `CIV_DEPS` from the environment.
 
 Releases are checked with an offline replica of the mod's own code checks against the game executable, the same checks
 against the EA/Origin executable, which is also GOG's, and the Steam one, mapped at other base addresses with the
-loader's relocations applied, a Wine test of the relocation reader on those images, a test of the vector maths, and a
-Wine test that the game's caller of an order is found through another mod's hook in front of CivDrive's. These tools
-and the packaging scripts work on the game's own code, which cannot be redistributed, so they are not part of this
-repository, and the `.sporemod` is only published on the [Releases](../../releases) page.
+loader's relocations applied, a Wine test of the relocation reader on those images, tests of the vector maths and of
+the whole driving code over artificial terrain, and a Wine test that the game's caller of an order is found through
+another mod's hook in front of CivDrive's. These tools and the packaging scripts work on the game's own code, which
+cannot be redistributed, so they are not part of this repository, and the `.sporemod` is only published on the
+[Releases](../../releases) page.
 
 ## Project layout
 
@@ -219,7 +236,7 @@ repository, and the `.sporemod` is only published on the [Releases](../../releas
 | --- | --- |
 | `src/core` | Entry point and hooks, the fixed tuning values |
 | `src/game` | Access to the game: functions through the ModAPI SDK's address table and raw addresses, each checked byte for byte at whatever address the game is loaded; the caller detection |
-| `src/pilot` | The control mode: input, driving, camera, attacks, spice claims, raids, the minimap marker |
+| `src/pilot` | The control mode: input, driving, camera, attacks, spice claims, raids, the minimap marker; `Motion.hpp` holds the driving physics without any calls into the game |
 | `src/render` | The transition layer with its shader, the range rings and the minimap marker |
 | `src/math` | Vector maths |
 | `shaders` | The transition pixel shader |
